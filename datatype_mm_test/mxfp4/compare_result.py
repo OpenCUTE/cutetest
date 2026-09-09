@@ -1,5 +1,3 @@
-import numpy as np
-
 test_id = 2
 shape = 64 * 2**test_id
 bias_type = 3

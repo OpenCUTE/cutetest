@@ -28,6 +28,14 @@
 #define CUTEDataTypemxfp4F32    10
 #define CUTEDataTypefp8e4m3F32  11
 #define CUTEDataTypefp8e5m2F32  12
+// Keep this table synchronized with cute_isa_v1.yaml and cute_fpe.h.
+#define CUTEDataTypeMxfp6e3m2F32 13
+#define CUTEDataTypeMxfp6e2m3F32 14
+#define CUTEDataTypeI4I4I32      15
+#define CUTEDataTypeI4U4I32      16
+#define CUTEDataTypeU4I4I32      17
+#define CUTEDataTypeU4U4I32      18
+#define CUTEDataTypemxint4F32    19
 
 
 // int issue_Matmul_Marco_Inst()

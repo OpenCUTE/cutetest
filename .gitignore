@@ -6,3 +6,9 @@
 **/log
 **/build
 **.vscode
+.DS_Store
+__pycache__/
+*.py[cod]
+/gemm_test/numeric_cases/
+/gemm_test/numeric_captures/
+/sv_fpe_datatype_mm_test/generated/

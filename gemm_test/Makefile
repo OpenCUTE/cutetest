@@ -3,7 +3,7 @@
 #################################
 
 # Change PREFIX to your toolchain prefix
-CUTEROOT = ${PWD}/../..
+CUTEROOT = $(CURDIR)/../..
 RVVTOOLCHAIN = ${CUTEROOT}/tool/riscv
 PREFIX = ${RVVTOOLCHAIN}/bin/riscv64-unknown-elf-
 
@@ -37,7 +37,8 @@ CFLAGS += -specs=$(libgloss_specs)
 LDFLAGS += -specs=$(libgloss_specs)
 
  
-PROGRAMS = cute_Matmul_mnk_256_256_64_zeroinit_transpose
+PROGRAMS = cute_Matmul_mnk_256_256_64_zeroinit_transpose \
+	cute_Matmul_mnk_256_256_64_zeroinit_transpose_golden_check
 NUMBERS := $(shell seq 1 64)
 
 NEWPROGRAMS :=
@@ -47,6 +48,12 @@ $(foreach i, $(NUMBERS), \
 )
 
 PROGRAMS += $(NEWPROGRAMS)
+
+NUMERIC_DTYPES ?= 0 1 2 3 4 5 6 7 8 9 10 11 12
+NUMERIC_PROGRAMS := $(foreach dtype,$(NUMERIC_DTYPES),gemm_numeric_dtype_$(dtype))
+NUMERIC_BATCH_PROGRAMS := $(foreach dtype,$(NUMERIC_DTYPES),gemm_numeric_batch_dtype_$(dtype))
+CAPTURE_CASE ?= 0
+CAPTURE_CASES ?= 1
 
 .DEFAULT_GOAL := default
 
@@ -67,6 +74,33 @@ PROGRAMS += $(NEWPROGRAMS)
 
 %.dump: %.riscv
 	$(OBJDUMP) -D -S $< > $@
+
+gemm_numeric_dtype_%.o: cute_gemm_numeric_case.c numeric_cases/dtype_%.h
+	$(GCC) $(CFLAGS) -DCASE_HEADER='"numeric_cases/dtype_$*.h"' -c $< -o $@
+
+gemm_numeric_dtype_%.riscv: gemm_numeric_dtype_%.o $(libgloss)
+	$(GCC) $(LDFLAGS) $< -o $@
+
+gemm_numeric_batch_dtype_%.o: cute_gemm_numeric_batch.c numeric_cases/batch_dtype_%.h
+	$(GCC) $(CFLAGS) -DCASE_HEADER='"numeric_cases/batch_dtype_$*.h"' -c $< -o $@
+
+gemm_numeric_batch_dtype_%.riscv: gemm_numeric_batch_dtype_%.o $(libgloss)
+	$(GCC) $(LDFLAGS) $< -o $@
+
+gemm_numeric_capture_dtype_%.o: cute_gemm_numeric_batch.c numeric_cases/batch_dtype_%.h
+	$(GCC) $(CFLAGS) -DCASE_HEADER='"numeric_cases/batch_dtype_$*.h"' \
+		-DCASE_FIRST=$(CAPTURE_CASE) -DCASES_TO_RUN=$(CAPTURE_CASES) -c $< -o $@
+
+gemm_numeric_capture_dtype_%.riscv: gemm_numeric_capture_dtype_%.o $(libgloss)
+	$(GCC) $(LDFLAGS) $< -o $@
+
+.PHONY: numeric-gemm numeric-gemm-batch generate-numeric-gemm-cases
+generate-numeric-gemm-cases:
+	python3 generate_numeric_gemm_cases.py --dtypes "$(NUMERIC_DTYPES)"
+
+numeric-gemm: generate-numeric-gemm-cases $(addsuffix .riscv,$(NUMERIC_PROGRAMS))
+
+numeric-gemm-batch: $(addsuffix .riscv,$(NUMERIC_BATCH_PROGRAMS))
 
 # gcc get_test.c -o get_value
 get_matrix_value: get_matrix_test.c

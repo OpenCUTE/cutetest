@@ -1,9 +1,16 @@
-import numpy as np
+import argparse
+
+parser = argparse.ArgumentParser(
+    description="Compare a CUTE CMemoryLoader trace against the NVFP4 golden matrix."
+)
+parser.add_argument("--input", help="Path to the simulator .out trace")
+parser.add_argument("--shape", type=int, help="Square GEMM dimension")
+args = parser.parse_args()
 
 test_id = 2
 
 # 指定矩阵大小
-shape = 64 * 2**test_id
+shape = args.shape if args.shape is not None else 64 * 2**test_id
 
 # 指定bias矩阵输入类型
 bias_type = 3
@@ -16,7 +23,7 @@ config="CUTE4TopsShuttle512D512V512M512Sysbus512Membus1CoreConfigdebug"
 
 # 指定测试名称
 test_name = f"cute_Matmul_nvfp4_mnk_{shape}_{shape}_{shape}_{bias_type_name[bias_type]}"
-input_file = f"{root_dir}sims/verilator/output/chipyard.harness.TestHarness.{config}/{test_name}.out"  # 要筛选的文件
+input_file = args.input or f"{root_dir}sims/verilator/output/chipyard.harness.TestHarness.{config}/{test_name}.out"
 output_file = f"./CML_Store_trace.out"  # 保存筛选结果的文件
 
 # 打开输入文件读取，输出文件写入

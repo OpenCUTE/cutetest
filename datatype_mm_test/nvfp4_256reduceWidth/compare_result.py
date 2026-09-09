@@ -1,5 +1,3 @@
-import numpy as np
-
 test_id = 2
 
 # 指定矩阵大小

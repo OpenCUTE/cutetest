@@ -1,0 +1,7 @@
+generated/*.h
+generated/generate_fp8e4m3_golden
+generated/generate_gemm_golden
+generated/results/
+*.o
+*.riscv
+*.dump
