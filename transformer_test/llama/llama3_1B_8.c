@@ -232,11 +232,10 @@ void fuse_ops_DEQUANT_ROPE_BF16CVRT(void * input,void *output,void * input_scale
         int output_offset = j * output_stride;
         int32_t* input_row = (int32_t*)(input + input_offset);
         _Float16* output_row = (_Float16*)(output + output_offset);
-        size_t avl, vl;
+        size_t vl;
         float_t scale = input_scale_f32[j] * weight_scale_f32[0];
         // 处理每两个元素（实部和虚部）
-        vl = __riscv_vsetvl_e32m4(avl);
-        for (int k = 0, avl = half_dim, vl = 0; avl > 0; k += vl, avl -= vl) {
+        for (int k = 0, avl = half_dim; avl > 0; k += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
 
             // 加载rope_theta参数
@@ -292,7 +291,7 @@ void fuse_ops_DEQUANT_BF16CVRT_With_T(void * input,void *output,void * input_sca
 
 
     for (int j = 0; j < dim_i; j++) {
-        size_t avl, vl;
+        size_t vl;
         float_t scale = weight_scale_f32[0];
         // 计算当前token的起始位置
         int input_offset = j * input_stride;
@@ -300,8 +299,7 @@ void fuse_ops_DEQUANT_BF16CVRT_With_T(void * input,void *output,void * input_sca
         int32_t* input_row = (int32_t*)(input + input_offset);
         _Float16* output_row = (_Float16*)(output + output_offset);
 
-        vl = __riscv_vsetvl_e32m4(avl);
-        for (int k = 0, avl = dim_j, vl = 0; avl > 0; k += vl, avl -= vl) {
+        for (int k = 0, avl = dim_j; avl > 0; k += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
             
             vint32m4_t input_vec = __riscv_vle32_v_i32m4(input_row + k, vl);
@@ -375,6 +373,19 @@ inline vfloat32m4_t vec_exp(vfloat32m4_t x, size_t vl) {
     return p;
 }
 
+static inline vbool8_t load_bitmask_b8(const uint8_t* base, size_t bit_offset, size_t vl) {
+    if ((bit_offset & 7u) == 0) {
+        return __riscv_vlm_v_b8(base + (bit_offset >> 3), vl);
+    }
+    vuint32m4_t vbit = __riscv_vadd_vx_u32m4(__riscv_vid_v_u32m4(vl), (uint32_t)bit_offset, vl);
+    vuint32m4_t vboff = __riscv_vsrl_vx_u32m4(vbit, 3, vl);
+    vuint32m4_t vshift = __riscv_vand_vx_u32m4(vbit, 7, vl);
+    vuint8m1_t vraw = __riscv_vluxei32_v_u8m1(base, vboff, vl);
+    vuint8m1_t vsh8 = __riscv_vncvt_x_x_w_u8m1(__riscv_vnsrl_wx_u16m2(vshift, 0, vl), vl);
+    vuint8m1_t vmasked = __riscv_vand_vx_u8m1(__riscv_vsrl_vv_u8m1(vraw, vsh8, vl), 1, vl);
+    return __riscv_vmsne_vx_u8m1_b8(vmasked, 0, vl);
+}
+
 inline void softmax_cvrtfp16(void* x, void* y, void* bitmask_ptr, int M, int N,uint64_t input_stride,uint64_t output_stride) {
     // printf("RISC-V specific implementation WORK IN PROGRESS\n");
     for (int i = 0; i < M; i++) {
@@ -383,33 +394,31 @@ inline void softmax_cvrtfp16(void* x, void* y, void* bitmask_ptr, int M, int N,u
         float_t* input_row_f32 = (float_t*)(x + input_offset);
         _Float16* output_row_f16 = (_Float16*)(y + output_offset);
 
-        size_t avl, vl;
+        size_t vl;
         size_t vl_0 = __riscv_vsetvl_e32m4(N);
         // 第一步：计算最大值
-        float max_val = input_row_f32[0];
-        vfloat32m4_t max_vec = __riscv_vfmv_v_f_f32m4(max_val, vl_0);
-        vl = __riscv_vsetvl_e32m4(avl);
+        float max_val = -INFINITY;
+        vfloat32m4_t max_vec = __riscv_vfmv_v_f_f32m4(-INFINITY, vl_0);
         for (int j = 0, avl = N; avl > 0; j += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
             vfloat32m4_t vec = __riscv_vle32_v_f32m4(&input_row_f32[j], vl);
-            vbool8_t mask = __riscv_vlm_v_b8((uint8_t*)(bitmask_ptr + (i * N + j)/8), vl);
+            vbool8_t mask = load_bitmask_b8((const uint8_t*)bitmask_ptr, (size_t)i * N + j, vl);
             // mask[i] ? op2[i] : op1[i]
             vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-INFINITY, vl), vec, mask, vl);
-            max_vec = __riscv_vfmax_vv_f32m4(max_vec, vec, vl);
+            max_vec = __riscv_vfmax_vv_f32m4_tu(max_vec, max_vec, vec, vl);
         }
-        max_val = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(-INFINITY, vl_0), vl_0));
+        max_val = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(-INFINITY, 1), vl_0));
         // 第二步：计算指数和求和
         float sum_exp = 0.0f;
         vfloat32m4_t sumexp_vec = __riscv_vfmv_v_f_f32m4(0.0f, vl_0);
         // 向量化计算指数和求和
-        vl = __riscv_vsetvl_e32m4(avl);
         for (int j = 0, avl = N; avl > 0; j += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
             vfloat32m4_t vec = __riscv_vle32_v_f32m4(&input_row_f32[j], vl);
             vec = __riscv_vfsub_vf_f32m4(vec, max_val, vl); // 减去最大值
 
             // 应用掩码
-            vbool8_t mask = __riscv_vlm_v_b8((uint8_t*)(bitmask_ptr + (i * N + j)/8), vl);
+            vbool8_t mask = load_bitmask_b8((const uint8_t*)bitmask_ptr, (size_t)i * N + j, vl);
             // vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-INFINITY, vl), vec, mask, vl);
             vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-90, vl), vec, mask, vl);
 
@@ -420,13 +429,12 @@ inline void softmax_cvrtfp16(void* x, void* y, void* bitmask_ptr, int M, int N,u
             __riscv_vse32_v_f32m4(&input_row_f32[j], exp_vec, vl);
             
             // 向量求和
-            sumexp_vec = __riscv_vfadd_vv_f32m4(sumexp_vec, exp_vec, vl);
+            sumexp_vec = __riscv_vfadd_vv_f32m4_tu(sumexp_vec, sumexp_vec, exp_vec, vl);
         }
-        sum_exp = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sumexp_vec, __riscv_vfmv_v_f_f32m1(0.0f, vl_0), vl_0));
+        sum_exp = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sumexp_vec, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl_0));
         
         // 第三步：归一化
         vfloat32m4_t inv_sum_exp_vec = __riscv_vfmv_v_f_f32m4(1.0f / sum_exp, vl_0);
-        vl = __riscv_vsetvl_e32m4(avl);
         for (int j = 0, avl = N; avl > 0; j += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
             vfloat32m4_t vec = __riscv_vle32_v_f32m4(&input_row_f32[j], vl);
@@ -474,17 +482,17 @@ void fuse_ops_MASKED_SOFTMAX_KVSCALE_BF16CVRT(void * input,void *output,void * i
             __riscv_vse32_v_f32m4(softmabuf_f32_row + k, div_done, vl);
         }
         // 第一步：计算最大值
-        float max_val = row_x[0];
-        vfloat32m4_t max_vec = __riscv_vfmv_v_f_f32m4(max_val, vl_0);
+        float max_val = -INFINITY;
+        vfloat32m4_t max_vec = __riscv_vfmv_v_f_f32m4(-INFINITY, vl_0);
         for (int j = 0, avl = dim_j; avl > 0; j += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
             vfloat32m4_t vec = __riscv_vle32_v_f32m4(&row_x[j], vl);
-            vbool8_t mask = __riscv_vlm_v_b8((uint8_t*)((uint8_t*)bitmask_ptr + ((i+(pos_)) * dim_j + j)/8), vl);
+            vbool8_t mask = load_bitmask_b8((const uint8_t*)bitmask_ptr, (size_t)(i + pos_) * dim_j + j, vl);
             // mask[i] ? op2[i] : op1[i]
             vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-INFINITY, vl), vec, mask, vl);
-            max_vec = __riscv_vfmax_vv_f32m4(max_vec, vec, vl);
+            max_vec = __riscv_vfmax_vv_f32m4_tu(max_vec, max_vec, vec, vl);
         }
-        max_val = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(-INFINITY, vl_0), vl_0));
+        max_val = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(-INFINITY, 1), vl_0));
         // 第二步：计算指数和求和
         float sum_exp = 0.0f;
         vfloat32m4_t sumexp_vec = __riscv_vfmv_v_f_f32m4(0.0f, vl_0);
@@ -495,7 +503,7 @@ void fuse_ops_MASKED_SOFTMAX_KVSCALE_BF16CVRT(void * input,void *output,void * i
             vec = __riscv_vfsub_vf_f32m4(vec, max_val, vl); // 减去最大值
 
             // 应用掩码
-            vbool8_t mask = __riscv_vlm_v_b8((uint8_t*)((uint8_t*)bitmask_ptr + ((i+(pos_)) * dim_j + j)/8), vl);
+            vbool8_t mask = load_bitmask_b8((const uint8_t*)bitmask_ptr, (size_t)(i + pos_) * dim_j + j, vl);
             // vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-INFINITY, vl), vec, mask, vl);
             vec = __riscv_vmerge_vvm_f32m4(__riscv_vfmv_v_f_f32m4(-90, vl), vec, mask, vl);
 
@@ -506,9 +514,9 @@ void fuse_ops_MASKED_SOFTMAX_KVSCALE_BF16CVRT(void * input,void *output,void * i
             __riscv_vse32_v_f32m4(&row_x[j], exp_vec, vl);
             
             // 向量求和
-            sumexp_vec = __riscv_vfadd_vv_f32m4(sumexp_vec, exp_vec, vl);
+            sumexp_vec = __riscv_vfadd_vv_f32m4_tu(sumexp_vec, sumexp_vec, exp_vec, vl);
         }
-        sum_exp = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sumexp_vec, __riscv_vfmv_v_f_f32m1(0.0f, vl_0), vl_0));
+        sum_exp = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sumexp_vec, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl_0));
         
         // 第三步：归一化
         vfloat32m4_t inv_sum_exp_vec = __riscv_vfmv_v_f_f32m4(1.0f / sum_exp, vl_0);
@@ -548,8 +556,7 @@ void fuse_ops_DEQUANT_RESADD(void * input,void *output,void * input_scale,void *
 
 
     for (int j = 0; j < seq_len; j++) {
-        size_t avl, vl;
-        vl = __riscv_vsetvl_e32m4(avl);
+        size_t vl;
         float_t scale = input_scale_f32[j] * weight_scale_f32[0];
         int input_offset = j * input_stride;
         int output_offset = j * output_stride;
@@ -594,8 +601,7 @@ void fuse_ops_DEQUANT_SILU(void * input,void *output,void * input_scale,void *we
         int output_offset = s * output_stride;
         int32_t* input_row = (int32_t*)(input + input_offset);
         float_t* output_row = (float_t*)(output + output_offset);
-        size_t avl, vl;
-        vl = __riscv_vsetvl_e32m4(avl);
+        size_t vl;
         float_t scale = input_scale_f32[s] * weight_scale_f32[0];
         for (int i = 0, avl = dim_j; avl > 0; i += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
@@ -627,9 +633,8 @@ void fuse_ops_DEQUANT_HADAMARD(void * input,void *output,void * input_scale,void
         int output_offset = s * output_stride;
         int32_t* input_row = (int32_t*)(input + input_offset);
         float_t* output_row = (float_t*)(output + output_offset);
-        size_t avl, vl;
+        size_t vl;
         float_t scale = input_scale_f32[s] * weight_scale_f32[0];
-        vl = __riscv_vsetvl_e32m4(avl);
         // vfloat32m4_t absmax_vec = __riscv_vfmv_v_f_f32m4(0.0f, vl);
         for (int i = 0, avl = dim_j; avl > 0; i += vl, avl -= vl) {
             vl = __riscv_vsetvl_e32m4(avl);
@@ -911,9 +916,9 @@ void smoothquant(float *input, int dim_i, int dim_j, int8_t *output, float_t* ou
                 vl = __riscv_vsetvl_e32m4(avl);
                 vfloat32m4_t v_x   = __riscv_vle32_v_f32m4(&row_A[j], vl);
                 vfloat32m4_t vfabs = __riscv_vfabs_v_f32m4(v_x, vl);
-                tmp = __riscv_vfmax_vv_f32m4(tmp, vfabs, vl);
+                tmp = __riscv_vfmax_vv_f32m4_tu(tmp, tmp, vfabs, vl);
             }
-            vfloat32m1_t tmp_m1_max = __riscv_vfmv_v_f_f32m1(0.0f, vl_0);
+            vfloat32m1_t tmp_m1_max = __riscv_vfmv_v_f_f32m1(0.0f, 1);
             tmp_m1_max = __riscv_vfredmax_vs_f32m4_f32m1(tmp, tmp_m1_max, vl_0);
 
             float token_max = __riscv_vfmv_f_s_f32m1_f32(tmp_m1_max);
@@ -974,9 +979,9 @@ void RMSnorm(float* input, float* output, float* per_channle_scale, float rms_ep
                 vl = __riscv_vsetvl_e32m4(avl);
                 vfloat32m4_t vec = __riscv_vle32_v_f32m4(&input[b * seq_len * hidden_dim + j * hidden_dim + h], vl);
                 vfloat32m4_t vec_2 = __riscv_vfmul_vv_f32m4(vec, vec, vl);
-                sum_vec = __riscv_vfadd_vv_f32m4(sum_vec, vec_2, vl);
+                sum_vec = __riscv_vfadd_vv_f32m4_tu(sum_vec, sum_vec, vec_2, vl);
             }
-            sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum_vec, __riscv_vfmv_v_f_f32m1(0.0f, vl_0), vl_0));
+            sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum_vec, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl_0));
             float rms = 1.0 / fast_sqrt(sum / hidden_dim + rms_epsilon);
             vfloat32m4_t rms_vec = __riscv_vfmv_v_f_f32m4(rms, vl_0);
             // 归一化并缩放
@@ -1006,9 +1011,9 @@ void RMSnorm_With_getabsmax_scale(float* input, float* output, float* per_channl
                 vl = __riscv_vsetvl_e32m4(avl);
                 vfloat32m4_t vec = __riscv_vle32_v_f32m4(&input[b * seq_len * hidden_dim + j * hidden_dim + h], vl);
                 vfloat32m4_t vec_2 = __riscv_vfmul_vv_f32m4(vec, vec, vl);
-                sum_vec = __riscv_vfadd_vv_f32m4(sum_vec, vec_2, vl);
+                sum_vec = __riscv_vfadd_vv_f32m4_tu(sum_vec, sum_vec, vec_2, vl);
             }
-            sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum_vec, __riscv_vfmv_v_f_f32m1(0.0f, vl_0), vl_0));
+            sum = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredusum_vs_f32m4_f32m1(sum_vec, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl_0));
             float rms = 1.0 / fast_sqrt(sum / hidden_dim + rms_epsilon);
             vfloat32m4_t rms_vec = __riscv_vfmv_v_f_f32m4(rms, vl_0);
             vfloat32m4_t max_vec = __riscv_vfmv_v_f_f32m4(0.0, vl_0);
@@ -1021,10 +1026,10 @@ void RMSnorm_With_getabsmax_scale(float* input, float* output, float* per_channl
                 scaled_vec = __riscv_vfmul_vv_f32m4(scaled_vec, per_channle_scale_vec, vl);
                 __riscv_vse32_v_f32m4(&output[b * seq_len * hidden_dim + j * hidden_dim + h], scaled_vec, vl);
                 vfloat32m4_t abs_max_vec = __riscv_vfabs_v_f32m4(scaled_vec, vl);
-                max_vec = __riscv_vfmax_vv_f32m4(max_vec, abs_max_vec, vl);
+                max_vec = __riscv_vfmax_vv_f32m4_tu(max_vec, max_vec, abs_max_vec, vl);
             }
 
-            float token_max = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(0.0f, vl_0), vl_0));
+            float token_max = __riscv_vfmv_f_s_f32m1_f32(__riscv_vfredmax_vs_f32m4_f32m1(max_vec, __riscv_vfmv_v_f_f32m1(0.0f, 1), vl_0));
             per_token_scale[b * seq_len + j] = token_max / (127.0f);
         }
     }
